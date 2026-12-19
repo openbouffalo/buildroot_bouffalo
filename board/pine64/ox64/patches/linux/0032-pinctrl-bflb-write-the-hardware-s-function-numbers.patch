@@ -1,0 +1,55 @@
+From 9f397e71ab0b08609accea960b7d69c81ff8ce38 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:25 +0100
+Subject: [PATCH 32/37] pinctrl: bflb: write the hardware's function numbers
+
+The pinctrl core numbers the functions consecutively in the order in which
+they are added, but the hardware numbers have gaps. Every function after
+"gpio" therefore got a wrong number, for example 15 instead of 19 for i2c2,
+and 24 instead of 31 for clock.
+
+Krzysztof Adamski proposed the same fix for the OpenBouffalo kernel in
+https://github.com/openbouffalo/linux/pull/6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/pinctrl/pinctrl-bflb.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pinctrl/pinctrl-bflb.c b/drivers/pinctrl/pinctrl-bflb.c
+index 4223fcc..4f3a48f 100644
+--- a/drivers/pinctrl/pinctrl-bflb.c
++++ b/drivers/pinctrl/pinctrl-bflb.c
+@@ -156,11 +156,19 @@ static int bflb_gpio_pinmux_set(struct pinctrl_dev *pctldev, unsigned int func,
+ 		unsigned int group)
+ {
+ 	struct bflb_gpio_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	struct function_desc *desc = pinmux_generic_get_function(pctldev, func);
++	u32 val;
++
++	if (!desc)
++		return -EINVAL;
++
++	/* func only counts the functions, and the hardware numbers have gaps */
++	val = (uintptr_t)desc->data;
+ 
+ 	bflb_gpio_set_reg(pctl, group, REG_GPIOx_FUNC_SEL,
+-		FIELD_PREP(REG_GPIOx_FUNC_SEL, func));
++		FIELD_PREP(REG_GPIOx_FUNC_SEL, val));
+ 
+-	dev_dbg(pctl->dev, "Pin %u set to function %u", group, func);
++	dev_dbg(pctl->dev, "Pin %u set to function %u", group, val);
+ 
+ 	return 0;
+ }
+@@ -677,7 +685,8 @@ static int bflb_gpio_pinctrl_probe(struct platform_device *pdev)
+ 	for (i = 0; i < ARRAY_SIZE(pinmux_functions); ++i) {
+ 		if (pinmux_functions[i]) {
+ 			res = pinmux_generic_add_function(pctl->pctldev,
+-					pinmux_functions[i], pin_names, npins, pctl);
++					pinmux_functions[i], pin_names, npins,
++					(void *)(uintptr_t)i);
+ 
+ 			dev_dbg(&pdev->dev, "Registered function %s with numeric %u",
+ 					pinmux_functions[i], i);

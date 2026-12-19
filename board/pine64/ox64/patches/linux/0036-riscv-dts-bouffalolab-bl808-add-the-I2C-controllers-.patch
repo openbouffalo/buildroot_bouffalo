@@ -1,0 +1,52 @@
+From 44ff3709bd07bb78d081fc3e1c2749d008f68b82 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:27 +0100
+Subject: [PATCH 36/37] riscv: dts: bouffalolab: bl808: add the I2C controllers
+ of the MM domain
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 29 ++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index 597fe2e..d1de670 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -89,6 +89,35 @@ seceng: seceng@0x20004000 {
+ 			status = "disabled";
+ 		};
+ 
++		i2c_clk: clock-controller@30007000 {
++			compatible = "bflb,bl808-mm-i2c-clk";
++			reg = <0x30007000 0x4>, <0x30007010 0x4>,
++			      <0x30007018 0x4>;
++			clocks = <&xtal>;
++			#clock-cells = <1>;
++			status = "disabled";
++		};
++
++		i2c2: i2c@30003000 {
++			compatible = "bflb,bl808-i2c";
++			reg = <0x30003000 0x1000>;
++			interrupts = <21 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&i2c_clk 0>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		i2c3: i2c@30004000 {
++			compatible = "bflb,bl808-i2c";
++			reg = <0x30004000 0x1000>;
++			interrupts = <22 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&i2c_clk 1>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		uart0: serial@30002000 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x30002000 0x1000>;

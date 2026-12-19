@@ -1,0 +1,486 @@
+From dbc6dd0282bf24ff7ca2c6659e8b530b90bfa188 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:27 +0100
+Subject: [PATCH 35/37] i2c: add driver for the Bouffalo Lab BL808 controller
+
+The controller performs whole transactions of up to 256 bytes, and a repeated
+START only between a write of up to 4 bytes and a read. Leave it to the I2C
+core to refuse everything else.
+
+This is based on the driver that Alessandro Guttrof submitted to the
+OpenBouffalo kernel in https://github.com/openbouffalo/linux/pull/12.
+
+Tested on a Sipeed M1s Dock with a DS3231, at 100 kHz on I2C2 and at 400 kHz
+on I2C3, with transfers of up to 256 bytes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/i2c/busses/Kconfig     |  11 +
+ drivers/i2c/busses/Makefile    |   1 +
+ drivers/i2c/busses/i2c-bl808.c | 422 +++++++++++++++++++++++++++++++++
+ 3 files changed, 434 insertions(+)
+ create mode 100644 drivers/i2c/busses/i2c-bl808.c
+
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index 9cfe8fc..6bceac0 100644
+--- a/drivers/i2c/busses/Kconfig
++++ b/drivers/i2c/busses/Kconfig
+@@ -465,6 +465,17 @@ config I2C_BCM2835
+ 	  This support is also available as a module.  If so, the module
+ 	  will be called i2c-bcm2835.
+ 
++config I2C_BL808
++	tristate "Bouffalo Lab BL808 I2C controller"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	help
++	  If you say yes to this option, support will be included for the
++	  I2C controllers of the Bouffalo Lab BL808 SoC.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called i2c-bl808.
++
+ config I2C_BCM_IPROC
+ 	tristate "Broadcom iProc I2C controller"
+ 	depends on ARCH_BCM_IPROC || COMPILE_TEST
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index af56fe2..fc3886a 100644
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -46,6 +46,7 @@ endif
+ obj-$(CONFIG_I2C_AU1550)	+= i2c-au1550.o
+ obj-$(CONFIG_I2C_AXXIA)		+= i2c-axxia.o
+ obj-$(CONFIG_I2C_BCM2835)	+= i2c-bcm2835.o
++obj-$(CONFIG_I2C_BL808)		+= i2c-bl808.o
+ obj-$(CONFIG_I2C_BCM_IPROC)	+= i2c-bcm-iproc.o
+ obj-$(CONFIG_I2C_CADENCE)	+= i2c-cadence.o
+ obj-$(CONFIG_I2C_CBUS_GPIO)	+= i2c-cbus-gpio.o
+diff --git a/drivers/i2c/busses/i2c-bl808.c b/drivers/i2c/busses/i2c-bl808.c
+new file mode 100644
+index 0000000..236e480
+--- /dev/null
++++ b/drivers/i2c/busses/i2c-bl808.c
+@@ -0,0 +1,422 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 I2C controller driver
++ *
++ * Takes over parts of the driver that Alessandro Guttrof wrote for the
++ * OpenBouffalo kernel, and the timing calculation of Bouffalo Lab's SDK.
++ *
++ * The hardware performs one whole transaction at a time, from START to STOP:
++ *
++ *   write: S addr+W [1-4 bytes] 1-256 bytes P
++ *   read:  S addr+W 1-4 bytes Sr addr+R 1-256 bytes P
++ *          S addr+R 1-256 bytes P
++ *
++ * It can neither send an address without data, nor any other combination of
++ * messages with a repeated START. The adapter quirks describe these limits.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++
++#define I2C_CONFIG			0x00
++#define I2C_CONFIG_M_EN			BIT(0)
++#define I2C_CONFIG_PKT_DIR_RD		BIT(1)
++#define I2C_CONFIG_SCL_SYNC_EN		BIT(3)
++#define I2C_CONFIG_SUB_ADDR_EN		BIT(4)
++#define I2C_CONFIG_SUB_ADDR_BC		GENMASK(6, 5)
++#define I2C_CONFIG_SLV_ADDR		GENMASK(17, 8)
++#define I2C_CONFIG_PKT_LEN		GENMASK(27, 20)
++
++#define I2C_INT_STS			0x04
++#define I2C_INT_END			BIT(0)
++#define I2C_INT_TXF			BIT(1)
++#define I2C_INT_RXF			BIT(2)
++#define I2C_INT_NAK			BIT(3)
++#define I2C_INT_ARB			BIT(4)
++#define I2C_INT_FER			BIT(5)
++#define I2C_INT_ALL			GENMASK(5, 0)
++#define I2C_INT_STS_MASK		GENMASK(13, 8)
++#define I2C_INT_STS_CLR			GENMASK(21, 16)
++#define I2C_INT_STS_EN			GENMASK(29, 24)
++
++#define I2C_SUB_ADDR			0x08
++
++#define I2C_BUS_BUSY			0x0c
++#define I2C_BUS_BUSY_STS		BIT(0)
++#define I2C_BUS_BUSY_CLR		BIT(1)
++
++#define I2C_PRD_START			0x10
++#define I2C_PRD_STOP			0x14
++#define I2C_PRD_DATA			0x18
++#define I2C_PRD_PH0			GENMASK(7, 0)
++#define I2C_PRD_PH1			GENMASK(15, 8)
++#define I2C_PRD_PH2			GENMASK(23, 16)
++#define I2C_PRD_PH3			GENMASK(31, 24)
++#define I2C_PRD_PH_MAX			256U
++
++#define I2C_FIFO_CONFIG_0		0x80
++#define I2C_FIFO_CONFIG_0_TX_CLR	BIT(2)
++#define I2C_FIFO_CONFIG_0_RX_CLR	BIT(3)
++
++#define I2C_FIFO_CONFIG_1		0x84
++#define I2C_FIFO_CONFIG_1_TX_CNT	GENMASK(1, 0)	/* free words */
++#define I2C_FIFO_CONFIG_1_RX_CNT	GENMASK(9, 8)	/* filled words */
++
++#define I2C_FIFO_WDATA			0x88
++#define I2C_FIFO_RDATA			0x8c
++
++#define BL808_I2C_MAX_LEN		256
++#define BL808_I2C_MAX_SUB_ADDR		4
++
++/* Input clock cycles that SCL synchronisation adds to data phase 1 */
++#define BL808_I2C_SYNC_CYCLES		3
++
++#define BL808_I2C_IDLE_TIMEOUT_US	10000
++#define BL808_I2C_XFER_TIMEOUT_MS	500
++
++struct bl808_i2c {
++	void __iomem *regs;
++	struct i2c_adapter adap;
++	struct completion done;
++	int irq;
++
++	/* The running transaction, owned by the interrupt handler */
++	u8 *buf;
++	unsigned int left;
++	bool read;
++	int err;
++};
++
++/* Unmasks only the given interrupts, and clears the ones that are latched */
++static void bl808_i2c_set_irqs(struct bl808_i2c *i2c, u32 irqs)
++{
++	writel(FIELD_PREP(I2C_INT_STS_EN, I2C_INT_ALL) |
++	       FIELD_PREP(I2C_INT_STS_CLR,
++			  I2C_INT_END | I2C_INT_NAK | I2C_INT_ARB) |
++	       FIELD_PREP(I2C_INT_STS_MASK, I2C_INT_ALL & ~irqs),
++	       i2c->regs + I2C_INT_STS);
++}
++
++static void bl808_i2c_stop(struct bl808_i2c *i2c)
++{
++	writel(I2C_CONFIG_SCL_SYNC_EN, i2c->regs + I2C_CONFIG);
++	writel(I2C_FIFO_CONFIG_0_TX_CLR | I2C_FIFO_CONFIG_0_RX_CLR,
++	       i2c->regs + I2C_FIFO_CONFIG_0);
++	bl808_i2c_set_irqs(i2c, 0);
++}
++
++static void bl808_i2c_fill_tx(struct bl808_i2c *i2c)
++{
++	while (i2c->left &&
++	       FIELD_GET(I2C_FIFO_CONFIG_1_TX_CNT,
++			 readl(i2c->regs + I2C_FIFO_CONFIG_1))) {
++		unsigned int i, n = min(i2c->left, 4U);
++		u32 word = 0;
++
++		for (i = 0; i < n; i++)
++			word |= (u32)*i2c->buf++ << (i * 8);
++
++		i2c->left -= n;
++		writel(word, i2c->regs + I2C_FIFO_WDATA);
++	}
++}
++
++static void bl808_i2c_drain_rx(struct bl808_i2c *i2c)
++{
++	while (i2c->left &&
++	       FIELD_GET(I2C_FIFO_CONFIG_1_RX_CNT,
++			 readl(i2c->regs + I2C_FIFO_CONFIG_1))) {
++		unsigned int i, n = min(i2c->left, 4U);
++		u32 word = readl(i2c->regs + I2C_FIFO_RDATA);
++
++		for (i = 0; i < n; i++)
++			*i2c->buf++ = word >> (i * 8);
++
++		i2c->left -= n;
++	}
++}
++
++static void bl808_i2c_mask_irq(struct bl808_i2c *i2c, u32 irq)
++{
++	u32 val = readl(i2c->regs + I2C_INT_STS);
++
++	/* Writing the clear bits as 0 keeps events that arrive meanwhile */
++	val &= ~I2C_INT_STS_CLR;
++	val |= FIELD_PREP(I2C_INT_STS_MASK, irq);
++	writel(val, i2c->regs + I2C_INT_STS);
++}
++
++static irqreturn_t bl808_i2c_irq(int irq, void *data)
++{
++	struct bl808_i2c *i2c = data;
++	u32 sts = readl(i2c->regs + I2C_INT_STS);
++
++	sts &= ~FIELD_GET(I2C_INT_STS_MASK, sts) & I2C_INT_ALL;
++	if (!sts)
++		return IRQ_NONE;
++
++	if (i2c->read)
++		bl808_i2c_drain_rx(i2c);
++	else if (sts & I2C_INT_TXF)
++		bl808_i2c_fill_tx(i2c);
++
++	if (sts & I2C_INT_FER) {
++		/* Not serviced in time: data was lost */
++		i2c->err = -EIO;
++	} else if (sts & I2C_INT_ARB) {
++		i2c->err = -EAGAIN;
++	} else if (i2c->read && !i2c->left) {
++		/* Ignore a NAK: we send one ourselves after the last byte */
++		if (!(sts & I2C_INT_END)) {
++			bl808_i2c_mask_irq(i2c, sts & I2C_INT_NAK);
++			return IRQ_HANDLED;
++		}
++		i2c->err = 0;
++	} else if (sts & I2C_INT_NAK) {
++		i2c->err = -ENXIO;
++	} else if (sts & I2C_INT_END) {
++		i2c->err = i2c->left ? -EIO : 0;
++	} else {
++		/* There is always room in the FIFO once all data is written */
++		if (!i2c->read && !i2c->left)
++			bl808_i2c_mask_irq(i2c, I2C_INT_TXF);
++		return IRQ_HANDLED;
++	}
++
++	bl808_i2c_set_irqs(i2c, 0);
++	complete(&i2c->done);
++
++	return IRQ_HANDLED;
++}
++
++static int bl808_i2c_wait_idle(struct bl808_i2c *i2c)
++{
++	void __iomem *reg = i2c->regs + I2C_BUS_BUSY;
++	u32 val;
++
++	if (!readl_poll_timeout(reg, val, !(val & I2C_BUS_BUSY_STS), 10,
++				BL808_I2C_IDLE_TIMEOUT_US))
++		return 0;
++
++	/* The flag stays set if a transaction was cut off before its STOP */
++	writel(I2C_BUS_BUSY_CLR, reg);
++
++	return readl_poll_timeout(reg, val, !(val & I2C_BUS_BUSY_STS), 10,
++				  BL808_I2C_IDLE_TIMEOUT_US) ? -EBUSY : 0;
++}
++
++static int bl808_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			  int num)
++{
++	struct bl808_i2c *i2c = i2c_get_adapdata(adap);
++	struct i2c_msg *msg = &msgs[num - 1];
++	u32 config, irqs;
++	int i, ret;
++
++	for (i = 0; i < num; i++)
++		if (msgs[i].flags & (I2C_M_TEN | I2C_M_RECV_LEN))
++			return -EOPNOTSUPP;
++
++	ret = bl808_i2c_wait_idle(i2c);
++	if (ret)
++		return ret;
++
++	bl808_i2c_stop(i2c);
++	reinit_completion(&i2c->done);
++
++	i2c->buf = msg->buf;
++	i2c->left = msg->len;
++	i2c->read = msg->flags & I2C_M_RD;
++	i2c->err = 0;
++
++	config = I2C_CONFIG_SCL_SYNC_EN |
++		 FIELD_PREP(I2C_CONFIG_SLV_ADDR, msg->addr) |
++		 FIELD_PREP(I2C_CONFIG_PKT_LEN, msg->len - 1);
++
++	/* The quirks only let a short write followed by a read through */
++	if (num == 2) {
++		u32 sub = 0;
++
++		for (i = 0; i < msgs[0].len; i++)
++			sub |= (u32)msgs[0].buf[i] << (i * 8);
++
++		writel(sub, i2c->regs + I2C_SUB_ADDR);
++		config |= I2C_CONFIG_SUB_ADDR_EN |
++			  FIELD_PREP(I2C_CONFIG_SUB_ADDR_BC, msgs[0].len - 1);
++	}
++
++	irqs = I2C_INT_END | I2C_INT_NAK | I2C_INT_ARB | I2C_INT_FER;
++	if (i2c->read) {
++		config |= I2C_CONFIG_PKT_DIR_RD;
++		irqs |= I2C_INT_RXF;
++		writel(config, i2c->regs + I2C_CONFIG);
++	} else {
++		writel(config, i2c->regs + I2C_CONFIG);
++		bl808_i2c_fill_tx(i2c);
++		if (i2c->left)
++			irqs |= I2C_INT_TXF;
++	}
++
++	bl808_i2c_set_irqs(i2c, irqs);
++	writel(config | I2C_CONFIG_M_EN, i2c->regs + I2C_CONFIG);
++
++	if (!wait_for_completion_timeout(&i2c->done, adap->timeout)) {
++		bl808_i2c_set_irqs(i2c, 0);
++		synchronize_irq(i2c->irq);
++		i2c->err = -ETIMEDOUT;
++		dev_dbg(&adap->dev, "transfer timed out\n");
++	}
++
++	/* The STOP may still be going out, and must not be cut short */
++	bl808_i2c_wait_idle(i2c);
++	bl808_i2c_stop(i2c);
++
++	return i2c->err ?: num;
++}
++
++static u32 bl808_i2c_func(struct i2c_adapter *adap)
++{
++	/* A quick command is an address without data */
++	return I2C_FUNC_I2C | (I2C_FUNC_SMBUS_EMUL & ~I2C_FUNC_SMBUS_QUICK);
++}
++
++static const struct i2c_algorithm bl808_i2c_algo = {
++	.master_xfer = bl808_i2c_xfer,
++	.functionality = bl808_i2c_func,
++};
++
++static const struct i2c_adapter_quirks bl808_i2c_quirks = {
++	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
++	.max_read_len = BL808_I2C_MAX_LEN,
++	.max_write_len = BL808_I2C_MAX_LEN,
++	.max_comb_1st_msg_len = BL808_I2C_MAX_SUB_ADDR,
++	.max_comb_2nd_msg_len = BL808_I2C_MAX_LEN,
++};
++
++static u32 bl808_i2c_prd(u32 ph0, u32 ph1, u32 ph2, u32 ph3)
++{
++	return FIELD_PREP(I2C_PRD_PH0, min(ph0, I2C_PRD_PH_MAX) - 1) |
++	       FIELD_PREP(I2C_PRD_PH1, min(ph1, I2C_PRD_PH_MAX) - 1) |
++	       FIELD_PREP(I2C_PRD_PH2, min(ph2, I2C_PRD_PH_MAX) - 1) |
++	       FIELD_PREP(I2C_PRD_PH3, min(ph3, I2C_PRD_PH_MAX) - 1);
++}
++
++/*
++ * A bit has four phases. SCL is low in the phases 0 and 3, and high in 1 and 2.
++ */
++static int bl808_i2c_set_speed(struct bl808_i2c *i2c, unsigned long rate,
++			       u32 freq)
++{
++	u32 period = DIV_ROUND_UP(rate, freq);
++	u32 ph0, ph1, ph2, ph3;
++
++	if (freq <= I2C_MAX_STANDARD_MODE_FREQ) {
++		ph0 = DIV_ROUND_CLOSEST(period, 4);
++		ph1 = ph0;
++		ph2 = period / 2 - ph0;
++	} else {
++		/* SCL has to be low for longer than it is high */
++		ph0 = DIV_ROUND_CLOSEST(period, 3);
++		ph1 = DIV_ROUND_CLOSEST(period, 6);
++		ph2 = DIV_ROUND_CLOSEST(period, 3) - ph1;
++	}
++	ph3 = period - ph0 - ph1 - ph2;
++
++	/* The register value of data phase 1 must not be 0 */
++	if (ph1 < BL808_I2C_SYNC_CYCLES + 2 || !ph2 || !ph3 ||
++	    max3(ph0, ph1 - BL808_I2C_SYNC_CYCLES, max(ph2, ph3)) >
++	    I2C_PRD_PH_MAX)
++		return -EINVAL;
++
++	writel(bl808_i2c_prd(ph0, ph1 - BL808_I2C_SYNC_CYCLES, ph2, ph3),
++	       i2c->regs + I2C_PRD_DATA);
++	writel(bl808_i2c_prd(ph0, ph0 + ph3, ph1 + ph2, ph3),
++	       i2c->regs + I2C_PRD_START);
++	writel(bl808_i2c_prd(ph0, ph1 + ph2, ph0, ph3),
++	       i2c->regs + I2C_PRD_STOP);
++
++	return 0;
++}
++
++static int bl808_i2c_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct i2c_timings timings;
++	struct bl808_i2c *i2c;
++	struct clk *clk;
++	int ret;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (!i2c)
++		return -ENOMEM;
++
++	init_completion(&i2c->done);
++
++	i2c->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->regs))
++		return PTR_ERR(i2c->regs);
++
++	i2c->irq = platform_get_irq(pdev, 0);
++	if (i2c->irq < 0)
++		return i2c->irq;
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get clock\n");
++
++	bl808_i2c_stop(i2c);
++
++	i2c_parse_fw_timings(dev, &timings, true);
++	ret = bl808_i2c_set_speed(i2c, clk_get_rate(clk), timings.bus_freq_hz);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "cannot make %u Hz from a %lu Hz clock\n",
++				     timings.bus_freq_hz, clk_get_rate(clk));
++
++	ret = devm_request_irq(dev, i2c->irq, bl808_i2c_irq, 0, dev_name(dev),
++			       i2c);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request interrupt\n");
++
++	i2c->adap.owner = THIS_MODULE;
++	i2c->adap.algo = &bl808_i2c_algo;
++	i2c->adap.quirks = &bl808_i2c_quirks;
++	i2c->adap.timeout = msecs_to_jiffies(BL808_I2C_XFER_TIMEOUT_MS);
++	i2c->adap.retries = 3;
++	i2c->adap.dev.parent = dev;
++	i2c->adap.dev.of_node = dev->of_node;
++	strscpy(i2c->adap.name, "Bouffalo Lab BL808 I2C adapter",
++		sizeof(i2c->adap.name));
++	i2c_set_adapdata(&i2c->adap, i2c);
++
++	return devm_i2c_add_adapter(dev, &i2c->adap);
++}
++
++static const struct of_device_id bl808_i2c_of_match[] = {
++	{ .compatible = "bflb,bl808-i2c" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_i2c_of_match);
++
++static struct platform_driver bl808_i2c_driver = {
++	.probe = bl808_i2c_probe,
++	.driver = {
++		.name = "i2c-bl808",
++		.of_match_table = bl808_i2c_of_match,
++	},
++};
++module_platform_driver(bl808_i2c_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 I2C controller driver");
++MODULE_LICENSE("GPL");

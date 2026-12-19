@@ -1,0 +1,51 @@
+From 49b5251937c31c9994f4eab842c3e42afff6aa6a Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:28 +0100
+Subject: [PATCH 37/37] riscv: dts: bouffalolab: m1s: enable I2C2 on IO6 and
+ IO7
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ .../boot/dts/bouffalolab/bl808-sipeed-m1s.dts | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts b/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
+index 29f1c03..c1e7b9d 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
+@@ -15,6 +15,7 @@ / {
+ 
+ 	aliases {
+ 		serial0 = &uart0;
++		i2c2 = &i2c2;
+ 	};
+ 
+ 	chosen {
+@@ -67,6 +68,26 @@ led {
+ 		pins = "GPIO8";
+ 		function = "gpio";
+ 	};
++
++	i2c2_pins: i2c2-pins {
++		pins = "GPIO6", "GPIO7";	/* SCL, SDA */
++		function = "i2c2";
++		bias-pull-up;
++		input-enable;
++		input-schmitt-enable;
++	};
++};
++
++&i2c_clk {
++	status = "okay";
++};
++
++/* On the header and the camera connector, with pull-ups on the Dock */
++&i2c2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&i2c2_pins>;
++	clock-frequency = <100000>;
++	status = "okay";
+ };
+ 
+ &seceng {

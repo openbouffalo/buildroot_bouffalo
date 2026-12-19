@@ -1,0 +1,94 @@
+From 90fc906f2a67ed623b3ba784fc6ec803be9aa825 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:26 +0100
+Subject: [PATCH 33/37] pinctrl: bflb: support pin configuration from the
+ device tree
+
+Pin muxing alone does not enable the input buffer of a pad, so peripherals
+with inputs, such as the camera interface, only work if earlier firmware
+happened to enable it. Implement the generic bias, input enable and input
+Schmitt trigger properties.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/pinctrl/pinctrl-bflb.c | 52 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/drivers/pinctrl/pinctrl-bflb.c b/drivers/pinctrl/pinctrl-bflb.c
+index 4f3a48f..ff167b9 100644
+--- a/drivers/pinctrl/pinctrl-bflb.c
++++ b/drivers/pinctrl/pinctrl-bflb.c
+@@ -23,6 +23,7 @@
+ #include <linux/regmap.h>
+ 
+ #include <linux/pinctrl/consumer.h>
++#include <linux/pinctrl/pinconf.h>
+ #include <linux/pinctrl/pinconf-generic.h>
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/pinctrl/pinmux.h>
+@@ -181,6 +182,56 @@ static const struct pinmux_ops bflb_gpio_pinmux_ops = {
+ 	.strict = true,
+ };
+ 
++/* Pin configuration functions */
++
++static int bflb_gpio_pinconf_group_set(struct pinctrl_dev *pctldev,
++		unsigned int group, unsigned long *configs,
++		unsigned int num_configs)
++{
++	struct bflb_gpio_pinctrl *pctl = pinctrl_dev_get_drvdata(pctldev);
++	unsigned int i;
++
++	/* Every group is a single pin, and has the number of that pin */
++	for (i = 0; i < num_configs; i++) {
++		u32 arg = pinconf_to_config_argument(configs[i]);
++		u32 mask, val;
++
++		switch (pinconf_to_config_param(configs[i])) {
++		case PIN_CONFIG_BIAS_DISABLE:
++			mask = REG_GPIOx_PD | REG_GPIOx_PU;
++			val = 0;
++			break;
++		case PIN_CONFIG_BIAS_PULL_DOWN:
++			mask = REG_GPIOx_PD | REG_GPIOx_PU;
++			val = REG_GPIOx_PD;
++			break;
++		case PIN_CONFIG_BIAS_PULL_UP:
++			mask = REG_GPIOx_PD | REG_GPIOx_PU;
++			val = REG_GPIOx_PU;
++			break;
++		case PIN_CONFIG_INPUT_ENABLE:
++			mask = REG_GPIOx_IE;
++			val = arg ? REG_GPIOx_IE : 0;
++			break;
++		case PIN_CONFIG_INPUT_SCHMITT_ENABLE:
++			mask = REG_GPIOx_SMT;
++			val = arg ? REG_GPIOx_SMT : 0;
++			break;
++		default:
++			return -ENOTSUPP;
++		}
++
++		bflb_gpio_set_reg(pctl, group, mask, val);
++	}
++
++	return 0;
++}
++
++static const struct pinconf_ops bflb_gpio_pinconf_ops = {
++	.is_generic = true,
++	.pin_config_group_set = bflb_gpio_pinconf_group_set,
++};
++
+ /* GPIO chip functions */
+ 
+ //AH: Get the current gpio direction
+@@ -663,6 +714,7 @@ static int bflb_gpio_pinctrl_probe(struct platform_device *pdev)
+ 	pctl->pinctrl_desc.npins = npins;
+ 	pctl->pinctrl_desc.pctlops = &bflb_gpio_pinctrl_ops;
+ 	pctl->pinctrl_desc.pmxops = &bflb_gpio_pinmux_ops;
++	pctl->pinctrl_desc.confops = &bflb_gpio_pinconf_ops;
+ 
+ 	pctl->pctldev =	devm_pinctrl_register(&pdev->dev, &pctl->pinctrl_desc,
+ 			pctl);
