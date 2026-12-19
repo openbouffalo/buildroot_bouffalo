@@ -1,0 +1,167 @@
+From a6522de235a7da969324711a391ecbf8848a67c7 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 13:47:26 +0100
+Subject: [PATCH 34/37] clk: add driver for the BL808 I2C clocks of the MM
+ domain
+
+Always use the crystal as the source: it is fast enough for I2C, and its rate
+does not depend on what the boot firmware has set up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/clk/Kconfig         |   8 +++
+ drivers/clk/Makefile        |   1 +
+ drivers/clk/clk-bl808-i2c.c | 112 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 121 insertions(+)
+ create mode 100644 drivers/clk/clk-bl808-i2c.c
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index 6b3b424..a6ad323 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -163,6 +163,14 @@ config COMMON_CLK_SI570
+ 	  This driver supports Silicon Labs 570/571/598/599 programmable
+ 	  clock generators.
+ 
++config COMMON_CLK_BL808_I2C
++	tristate "Clock driver for the Bouffalo Lab BL808 I2C controllers"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	default I2C_BL808 if SOC_BOUFFALOLAB
++	help
++	  This driver supports the clocks of the two I2C controllers in the
++	  MM domain of the Bouffalo Lab BL808 SoC, I2C2 and I2C3.
++
+ config COMMON_CLK_BM1880
+ 	bool "Clock driver for Bitmain BM1880 SoC"
+ 	depends on ARCH_BITMAIN || COMPILE_TEST
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 7cb0005..93f607e 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -24,6 +24,7 @@ obj-$(CONFIG_MACH_ASM9260)		+= clk-asm9260.o
+ obj-$(CONFIG_COMMON_CLK_AXI_CLKGEN)	+= clk-axi-clkgen.o
+ obj-$(CONFIG_ARCH_AXXIA)		+= clk-axm5516.o
+ obj-$(CONFIG_COMMON_CLK_BD718XX)	+= clk-bd718x7.o
++obj-$(CONFIG_COMMON_CLK_BL808_I2C)	+= clk-bl808-i2c.o
+ obj-$(CONFIG_COMMON_CLK_BM1880)		+= clk-bm1880.o
+ obj-$(CONFIG_COMMON_CLK_CDCE706)	+= clk-cdce706.o
+ obj-$(CONFIG_COMMON_CLK_CDCE925)	+= clk-cdce925.o
+diff --git a/drivers/clk/clk-bl808-i2c.c b/drivers/clk/clk-bl808-i2c.c
+new file mode 100644
+index 0000000..09d170f
+--- /dev/null
++++ b/drivers/clk/clk-bl808-i2c.c
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 clock driver for the I2C controllers of the MM domain
++ *
++ *   xtal 40 MHz -\
++ *                 mux -+-> /1..256 -> gate -> I2C2
++ *   bus clock ---/     \-> /1..256 -> gate -> I2C3
++ *
++ * The rate of the bus clock depends on what the boot firmware has set up. The
++ * driver therefore always selects the crystal, which is fast enough for I2C,
++ * and leaves the dividers at 1.
++ */
++
++#include <linux/bits.h>
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++/* MM_GLB mm_clk_ctrl_cpu (0x30007000) */
++#define I2C_CLK_SEL_XTAL	BIT(6)
++
++/* MM_GLB mm_clk_ctrl_peri (0x30007010) and mm_clk_ctrl_peri3 (0x30007018) */
++#define I2C_CLK_DIV_MASK	GENMASK(7, 0)
++#define I2C_CLK_DIV_EN		BIT(8)
++#define I2C_CLK_EN_BIT		9
++
++#define BL808_I2C_CLK_COUNT	2
++
++struct bl808_i2c_clk {
++	spinlock_t lock;	/* serialises register updates */
++	struct clk_hw_onecell_data data;	/* must be last */
++};
++
++static int bl808_i2c_clk_probe(struct platform_device *pdev)
++{
++	static const char * const names[BL808_I2C_CLK_COUNT] = {
++		"mm_i2c2", "mm_i2c3",
++	};
++	static const struct clk_parent_data parent = { .index = 0 };
++	void __iomem *sel_reg, *regs[BL808_I2C_CLK_COUNT];
++	struct device *dev = &pdev->dev;
++	struct bl808_i2c_clk *priv;
++	unsigned int i;
++	u32 val;
++
++	priv = devm_kzalloc(dev, struct_size(priv, data.hws,
++					     BL808_I2C_CLK_COUNT), GFP_KERNEL);
++	if (!priv)
++		return -ENOMEM;
++
++	spin_lock_init(&priv->lock);
++	priv->data.num = BL808_I2C_CLK_COUNT;
++
++	sel_reg = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(sel_reg))
++		return PTR_ERR(sel_reg);
++
++	/* The source and dividers may only be changed while the clocks are off */
++	for (i = 0; i < BL808_I2C_CLK_COUNT; i++) {
++		regs[i] = devm_platform_ioremap_resource(pdev, i + 1);
++		if (IS_ERR(regs[i]))
++			return PTR_ERR(regs[i]);
++
++		val = readl(regs[i]);
++		val &= ~BIT(I2C_CLK_EN_BIT);
++		writel(val, regs[i]);
++
++		val &= ~I2C_CLK_DIV_MASK;
++		val |= I2C_CLK_DIV_EN;
++		writel(val, regs[i]);
++	}
++
++	writel(readl(sel_reg) | I2C_CLK_SEL_XTAL, sel_reg);
++
++	for (i = 0; i < BL808_I2C_CLK_COUNT; i++) {
++		struct clk_hw *hw;
++
++		hw = devm_clk_hw_register_gate_parent_data(dev, names[i],
++							   &parent, 0, regs[i],
++							   I2C_CLK_EN_BIT, 0,
++							   &priv->lock);
++		if (IS_ERR(hw))
++			return dev_err_probe(dev, PTR_ERR(hw),
++					     "failed to register %s\n",
++					     names[i]);
++		priv->data.hws[i] = hw;
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get,
++					   &priv->data);
++}
++
++static const struct of_device_id bl808_i2c_clk_of_match[] = {
++	{ .compatible = "bflb,bl808-mm-i2c-clk" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_i2c_clk_of_match);
++
++static struct platform_driver bl808_i2c_clk_driver = {
++	.probe = bl808_i2c_clk_probe,
++	.driver = {
++		.name = "bl808-i2c-clk",
++		.of_match_table = bl808_i2c_clk_of_match,
++	},
++};
++module_platform_driver(bl808_i2c_clk_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 I2C clock driver");
++MODULE_LICENSE("GPL");

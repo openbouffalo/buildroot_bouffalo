@@ -1,0 +1,524 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 19:34:42 +0100
+Subject: [PATCH] spi: add driver for the Bouffalo Lab BL808 controller
+
+Supports the controller as a host, with 8, 16 and 32 bits per word and
+without DMA. Chip selects have to be GPIOs, as the controller releases its
+own one whenever the FIFO runs empty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/spi/Kconfig     |  12 ++
+ drivers/spi/Makefile    |   1 +
+ drivers/spi/spi-bl808.c | 465 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 478 insertions(+)
+ create mode 100644 drivers/spi/spi-bl808.c
+
+diff --git a/drivers/spi/Kconfig b/drivers/spi/Kconfig
+index 8962b25..c95e900 100644
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -215,6 +215,18 @@ config SPI_BCMBCA_HSSPI
+ 	  that adds the capability to allow the driver to control chip select
+ 	  explicitly.
+ 
++config SPI_BL808
++	tristate "Bouffalo Lab BL808 SPI controller"
++	depends on SOC_BOUFFALOLAB || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK && OF
++	select MFD_SYSCON
++	help
++	  If you say yes to this option, support will be included for the
++	  SPI controllers of the Bouffalo Lab BL808 SoC, as a host.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called spi-bl808.
++
+ config SPI_BITBANG
+ 	tristate "Utilities for Bitbanging SPI masters"
+ 	help
+diff --git a/drivers/spi/Makefile b/drivers/spi/Makefile
+index 080c2c1..9f521a0 100644
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -34,6 +34,7 @@ obj-$(CONFIG_SPI_BCM63XX_HSSPI)		+= spi-bcm63xx-hsspi.o
+ obj-$(CONFIG_SPI_BCMBCA_HSSPI)		+= spi-bcmbca-hsspi.o
+ obj-$(CONFIG_SPI_BCM_QSPI)		+= spi-iproc-qspi.o spi-brcmstb-qspi.o spi-bcm-qspi.o
+ obj-$(CONFIG_SPI_BITBANG)		+= spi-bitbang.o
++obj-$(CONFIG_SPI_BL808)			+= spi-bl808.o
+ obj-$(CONFIG_SPI_BUTTERFLY)		+= spi-butterfly.o
+ obj-$(CONFIG_SPI_CADENCE)		+= spi-cadence.o
+ obj-$(CONFIG_SPI_CADENCE_QUADSPI)	+= spi-cadence-quadspi.o
+diff --git a/drivers/spi/spi-bl808.c b/drivers/spi/spi-bl808.c
+new file mode 100644
+index 0000000..5ee1d82
+--- /dev/null
++++ b/drivers/spi/spi-bl808.c
+@@ -0,0 +1,465 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bouffalo Lab BL808 SPI controller driver
++ *
++ * Uses the controller as a host, without DMA. Its own chip select is not used,
++ * because the hardware releases it whenever the FIFO runs empty. Chip selects
++ * therefore have to be GPIOs (cs-gpios).
++ *
++ * The controller sends and receives at the same time. As a byte is only
++ * written when there is room for its answer, the RX FIFO cannot overflow, and
++ * a late interrupt merely pauses the clock.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/clk.h>
++#include <linux/completion.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/jiffies.h>
++#include <linux/math.h>
++#include <linux/mfd/syscon.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/sched.h>
++#include <linux/spi/spi.h>
++
++#include <asm/unaligned.h>
++
++#define SPI_CONFIG			0x00
++#define SPI_CONFIG_M_EN			BIT(0)
++#define SPI_CONFIG_FRAME_SIZE		GENMASK(3, 2)
++#define SPI_CONFIG_SCLK_POL		BIT(4)
++#define SPI_CONFIG_SCLK_PH		BIT(5)
++#define SPI_CONFIG_BIT_INV		BIT(6)
++#define SPI_CONFIG_BYTE_INV		BIT(7)
++
++#define SPI_INT_STS			0x04
++#define SPI_INT_RXF			BIT(2)
++#define SPI_INT_STS_MASK		GENMASK(13, 8)
++#define SPI_INT_STS_CLR			(BIT(16) | BIT(19) | BIT(20))
++#define SPI_INT_STS_EN			GENMASK(29, 24)
++
++#define SPI_BUS_BUSY			0x08
++#define SPI_BUS_BUSY_STS		BIT(0)
++
++#define SPI_PRD_0			0x10
++#define SPI_PRD_0_S			GENMASK(7, 0)
++#define SPI_PRD_0_P			GENMASK(15, 8)
++#define SPI_PRD_0_D_PH_0		GENMASK(23, 16)
++#define SPI_PRD_0_D_PH_1		GENMASK(31, 24)
++#define SPI_PRD_1			0x14
++#define SPI_PRD_1_I			GENMASK(7, 0)
++
++#define SPI_FIFO_CONFIG_0		0x80
++#define SPI_FIFO_CONFIG_0_TX_CLR	BIT(2)
++#define SPI_FIFO_CONFIG_0_RX_CLR	BIT(3)
++#define SPI_FIFO_CONFIG_0_TX_OVERFLOW	BIT(4)
++#define SPI_FIFO_CONFIG_0_RX_OVERFLOW	BIT(6)
++#define SPI_FIFO_CONFIG_0_RX_UNDERFLOW	BIT(7)
++#define SPI_FIFO_CONFIG_0_ERRORS	(SPI_FIFO_CONFIG_0_TX_OVERFLOW | \
++					 SPI_FIFO_CONFIG_0_RX_OVERFLOW | \
++					 SPI_FIFO_CONFIG_0_RX_UNDERFLOW)
++
++#define SPI_FIFO_CONFIG_1		0x84
++#define SPI_FIFO_CONFIG_1_RX_CNT	GENMASK(13, 8)
++#define SPI_FIFO_CONFIG_1_RX_TH		GENMASK(28, 24)
++
++#define SPI_FIFO_WDATA			0x88
++#define SPI_FIFO_RDATA			0x8c
++
++#define SPI_FIFO_SIZE			32
++
++/* One clock cycle takes two phases of 1 to 256 input clocks each */
++#define SPI_MIN_DIV			2
++#define SPI_MAX_DIV			512
++
++/*
++ * Below these times, busy waiting costs less than interrupts do. The first one
++ * is for a whole transfer, and the second for half of the FIFO.
++ */
++#define SPI_POLL_XFER_NS		40000
++#define SPI_POLL_HALF_FIFO_NS		10000
++
++#define SPI_STALL_MS			100
++
++struct bl808_spi {
++	void __iomem *base;
++	struct device *dev;
++	struct clk *clk;
++	int irq;
++	struct completion done;
++	u32 config;
++
++	/* The current transfer */
++	const u8 *tx;
++	u8 *rx;
++	unsigned int tx_left;
++	unsigned int rx_left;
++	unsigned int width;	/* bytes per FIFO entry */
++};
++
++static void bl808_spi_mask_irqs(struct bl808_spi *spi)
++{
++	writel(SPI_INT_STS_EN | SPI_INT_STS_CLR | SPI_INT_STS_MASK,
++	       spi->base + SPI_INT_STS);
++}
++
++static void bl808_spi_unmask_rx_irq(struct bl808_spi *spi)
++{
++	writel(SPI_INT_STS_EN |
++	       (SPI_INT_STS_MASK & ~FIELD_PREP(SPI_INT_STS_MASK, SPI_INT_RXF)),
++	       spi->base + SPI_INT_STS);
++}
++
++static void bl808_spi_clear_fifos(struct bl808_spi *spi)
++{
++	writel(SPI_FIFO_CONFIG_0_TX_CLR | SPI_FIFO_CONFIG_0_RX_CLR,
++	       spi->base + SPI_FIFO_CONFIG_0);
++}
++
++static void bl808_spi_reset(struct bl808_spi *spi)
++{
++	bl808_spi_mask_irqs(spi);
++	writel(spi->config & ~SPI_CONFIG_M_EN, spi->base + SPI_CONFIG);
++	bl808_spi_clear_fifos(spi);
++	writel(spi->config, spi->base + SPI_CONFIG);
++}
++
++static void bl808_spi_write_entry(struct bl808_spi *spi)
++{
++	u32 val = 0;
++
++	if (spi->tx) {
++		switch (spi->width) {
++		case 1:
++			val = *spi->tx;
++			break;
++		case 2:
++			val = get_unaligned((const u16 *)spi->tx);
++			break;
++		case 4:
++			val = get_unaligned((const u32 *)spi->tx);
++			break;
++		}
++		spi->tx += spi->width;
++	}
++
++	writel(val, spi->base + SPI_FIFO_WDATA);
++	spi->tx_left -= spi->width;
++}
++
++static void bl808_spi_read_entry(struct bl808_spi *spi)
++{
++	u32 val = readl(spi->base + SPI_FIFO_RDATA);
++
++	if (spi->rx) {
++		switch (spi->width) {
++		case 1:
++			*spi->rx = val;
++			break;
++		case 2:
++			put_unaligned((u16)val, (u16 *)spi->rx);
++			break;
++		case 4:
++			put_unaligned(val, (u32 *)spi->rx);
++			break;
++		}
++		spi->rx += spi->width;
++	}
++
++	spi->rx_left -= spi->width;
++}
++
++/* Returns false if there was nothing to read */
++static bool bl808_spi_pump(struct bl808_spi *spi)
++{
++	unsigned int count;
++	bool progress;
++
++	/* The FIFO counters count bytes, for all widths */
++	count = FIELD_GET(SPI_FIFO_CONFIG_1_RX_CNT,
++			  readl(spi->base + SPI_FIFO_CONFIG_1));
++	count = min(count, spi->rx_left);
++	progress = count >= spi->width;
++
++	for (; count >= spi->width; count -= spi->width)
++		bl808_spi_read_entry(spi);
++
++	/* What has been sent and not read yet may take up to one FIFO */
++	while (spi->tx_left && spi->rx_left - spi->tx_left < SPI_FIFO_SIZE)
++		bl808_spi_write_entry(spi);
++
++	return progress;
++}
++
++/* Request an interrupt for half a FIFO, or for the rest of the transfer */
++static void bl808_spi_set_threshold(struct bl808_spi *spi)
++{
++	unsigned int want = min(spi->rx_left, SPI_FIFO_SIZE / 2U);
++
++	/* It comes when there is more in the FIFO than the threshold */
++	writel(FIELD_PREP(SPI_FIFO_CONFIG_1_RX_TH, want - 1),
++	       spi->base + SPI_FIFO_CONFIG_1);
++}
++
++static irqreturn_t bl808_spi_isr(int irq, void *data)
++{
++	struct bl808_spi *spi = data;
++	u32 status = readl(spi->base + SPI_INT_STS);
++
++	status &= ~FIELD_GET(SPI_INT_STS_MASK, status);
++	if (!(status & SPI_INT_RXF))
++		return IRQ_NONE;
++
++	bl808_spi_pump(spi);
++
++	if (spi->rx_left) {
++		bl808_spi_set_threshold(spi);
++	} else {
++		bl808_spi_mask_irqs(spi);
++		complete(&spi->done);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static int bl808_spi_run_irq(struct bl808_spi *spi, unsigned long timeout)
++{
++	reinit_completion(&spi->done);
++	bl808_spi_pump(spi);
++	bl808_spi_set_threshold(spi);
++	bl808_spi_unmask_rx_irq(spi);
++
++	if (wait_for_completion_timeout(&spi->done, timeout))
++		return 0;
++
++	bl808_spi_mask_irqs(spi);
++	synchronize_irq(spi->irq);
++
++	/* It may have made it after all */
++	return spi->rx_left ? -ETIMEDOUT : 0;
++}
++
++static int bl808_spi_run_poll(struct bl808_spi *spi)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(SPI_STALL_MS);
++
++	while (spi->rx_left) {
++		/* Look at the time first, as this task may lose the CPU */
++		bool late = time_after(jiffies, deadline);
++
++		if (bl808_spi_pump(spi)) {
++			deadline = jiffies + msecs_to_jiffies(SPI_STALL_MS);
++			cond_resched();
++			continue;
++		}
++
++		if (late)
++			return -ETIMEDOUT;
++		cpu_relax();
++	}
++
++	return 0;
++}
++
++static u32 bl808_spi_set_speed(struct bl808_spi *spi, u32 speed_hz)
++{
++	unsigned long rate = clk_get_rate(spi->clk);
++	unsigned int div, ph0, ph1;
++
++	div = clamp_t(unsigned long, DIV_ROUND_UP(rate, speed_hz),
++		      SPI_MIN_DIV, SPI_MAX_DIV);
++	ph1 = div / 2;
++	ph0 = div - ph1;
++
++	writel(FIELD_PREP(SPI_PRD_0_S, ph0 - 1) |
++	       FIELD_PREP(SPI_PRD_0_P, ph0 - 1) |
++	       FIELD_PREP(SPI_PRD_0_D_PH_0, ph0 - 1) |
++	       FIELD_PREP(SPI_PRD_0_D_PH_1, ph1 - 1), spi->base + SPI_PRD_0);
++	writel(FIELD_PREP(SPI_PRD_1_I, ph0 - 1), spi->base + SPI_PRD_1);
++
++	return rate / div;
++}
++
++/* Sets the idle level of the clock, before the chip select becomes active */
++static int bl808_spi_prepare_message(struct spi_controller *host,
++				     struct spi_message *msg)
++{
++	struct bl808_spi *spi = spi_controller_get_devdata(host);
++	u32 mode = msg->spi->mode;
++
++	spi->config = SPI_CONFIG_M_EN;
++	if (mode & SPI_CPOL)
++		spi->config |= SPI_CONFIG_SCLK_POL;
++	/* This bit has the opposite meaning of CPHA */
++	if (!(mode & SPI_CPHA))
++		spi->config |= SPI_CONFIG_SCLK_PH;
++	if (mode & SPI_LSB_FIRST)
++		spi->config |= SPI_CONFIG_BIT_INV;
++
++	writel(spi->config, spi->base + SPI_CONFIG);
++
++	return 0;
++}
++
++static int bl808_spi_transfer_one(struct spi_controller *host,
++				  struct spi_device *device,
++				  struct spi_transfer *xfer)
++{
++	struct bl808_spi *spi = spi_controller_get_devdata(host);
++	u32 bit_ns, val;
++	u64 xfer_ns;
++	int ret;
++
++	if (!xfer->len)
++		return 0;
++
++	spi->tx = xfer->tx_buf;
++	spi->rx = xfer->rx_buf;
++	spi->tx_left = xfer->len;
++	spi->rx_left = xfer->len;
++	spi->width = xfer->bits_per_word / BITS_PER_BYTE;
++
++	spi->config &= ~(SPI_CONFIG_BYTE_INV | SPI_CONFIG_FRAME_SIZE);
++	if (spi->width > 1) {
++		/*
++		 * Words have the order of the CPU in memory. They start with
++		 * the most significant byte on the bus, unless LSB is first.
++		 */
++		if (!(device->mode & SPI_LSB_FIRST))
++			spi->config |= SPI_CONFIG_BYTE_INV;
++	} else if (IS_ALIGNED(xfer->len, 4)) {
++		/* Four bytes at once, lowest address first */
++		spi->width = 4;
++	}
++	spi->config |= FIELD_PREP(SPI_CONFIG_FRAME_SIZE, spi->width - 1);
++
++	xfer->effective_speed_hz = bl808_spi_set_speed(spi, xfer->speed_hz);
++	writel(spi->config, spi->base + SPI_CONFIG);
++	bl808_spi_clear_fifos(spi);
++
++	bit_ns = DIV_ROUND_UP(NSEC_PER_SEC, xfer->effective_speed_hz);
++	xfer_ns = (u64)xfer->len * BITS_PER_BYTE * bit_ns;
++
++	if (xfer_ns < SPI_POLL_XFER_NS ||
++	    SPI_FIFO_SIZE / 2 * BITS_PER_BYTE * bit_ns < SPI_POLL_HALF_FIFO_NS)
++		ret = bl808_spi_run_poll(spi);
++	else
++		ret = bl808_spi_run_irq(spi, nsecs_to_jiffies(2 * xfer_ns) +
++					msecs_to_jiffies(SPI_STALL_MS) + 1);
++
++	/* The last bit has been sampled, but the clock may not be idle yet */
++	if (!ret)
++		ret = readl_poll_timeout(spi->base + SPI_BUS_BUSY, val,
++					 !(val & SPI_BUS_BUSY_STS), 0, 1000);
++	if (ret) {
++		dev_err(spi->dev, "%u of %u bytes left after a timeout\n",
++			spi->rx_left, xfer->len);
++		goto err_reset;
++	}
++
++	val = readl(spi->base + SPI_FIFO_CONFIG_0);
++	if (val & SPI_FIFO_CONFIG_0_ERRORS) {
++		dev_err(spi->dev, "FIFO error, status 0x%x\n", val);
++		ret = -EIO;
++		goto err_reset;
++	}
++
++	return 0;
++
++err_reset:
++	bl808_spi_reset(spi);
++	return ret;
++}
++
++static int bl808_spi_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct spi_controller *host;
++	struct bl808_spi *spi;
++	struct regmap *glb;
++	unsigned int bit;
++	int ret;
++
++	host = devm_spi_alloc_host(dev, sizeof(*spi));
++	if (!host)
++		return -ENOMEM;
++
++	spi = spi_controller_get_devdata(host);
++	spi->dev = dev;
++	init_completion(&spi->done);
++
++	spi->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(spi->base))
++		return PTR_ERR(spi->base);
++
++	spi->irq = platform_get_irq(pdev, 0);
++	if (spi->irq < 0)
++		return spi->irq;
++
++	spi->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(spi->clk))
++		return dev_err_probe(dev, PTR_ERR(spi->clk),
++				     "failed to get the clock\n");
++
++	/*
++	 * The pads need to know that this is a host. The bit after that swaps
++	 * MOSI and MISO, and is cleared to have the pins of the datasheet.
++	 */
++	glb = syscon_regmap_lookup_by_phandle_args(dev->of_node,
++						   "bflb,host-mode", 1, &bit);
++	if (IS_ERR(glb))
++		return dev_err_probe(dev, PTR_ERR(glb),
++				     "failed to get bflb,host-mode\n");
++	if (bit > 30)
++		return dev_err_probe(dev, -EINVAL, "invalid bflb,host-mode\n");
++	ret = regmap_update_bits(glb, 0, BIT(bit) | BIT(bit + 1), BIT(bit));
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to select host mode\n");
++
++	spi->config = SPI_CONFIG_M_EN | SPI_CONFIG_SCLK_PH;
++	bl808_spi_reset(spi);
++
++	ret = devm_request_irq(dev, spi->irq, bl808_spi_isr, 0, dev_name(dev),
++			       spi);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++
++	host->dev.of_node = dev->of_node;
++	host->bus_num = -1;
++	host->use_gpio_descriptors = true;
++	host->mode_bits = SPI_CPOL | SPI_CPHA | SPI_LSB_FIRST;
++	host->bits_per_word_mask = SPI_BPW_MASK(8) | SPI_BPW_MASK(16) |
++				   SPI_BPW_MASK(32);
++	host->max_speed_hz = clk_get_rate(spi->clk) / SPI_MIN_DIV;
++	host->min_speed_hz = DIV_ROUND_UP(clk_get_rate(spi->clk), SPI_MAX_DIV);
++	host->prepare_message = bl808_spi_prepare_message;
++	host->transfer_one = bl808_spi_transfer_one;
++	platform_set_drvdata(pdev, host);
++
++	return devm_spi_register_controller(dev, host);
++}
++
++static const struct of_device_id bl808_spi_of_match[] = {
++	{ .compatible = "bflb,bl808-spi" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bl808_spi_of_match);
++
++static struct platform_driver bl808_spi_driver = {
++	.probe = bl808_spi_probe,
++	.driver = {
++		.name = "spi-bl808",
++		.of_match_table = bl808_spi_of_match,
++	},
++};
++module_platform_driver(bl808_spi_driver);
++
++MODULE_DESCRIPTION("Bouffalo Lab BL808 SPI controller driver");
++MODULE_LICENSE("GPL");

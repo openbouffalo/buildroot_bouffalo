@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 20:59:58 +0100
+Subject: [PATCH] riscv: dts: bouffalolab: m1s: enable SPI1 on IO28 to IO31
+
+These are four free pins next to each other on the header of the M1s Dock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ .../boot/dts/bouffalolab/bl808-sipeed-m1s.dts | 36 +++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts b/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
+index c1e7b9d..f0332be 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
++++ b/arch/riscv/boot/dts/bouffalolab/bl808-sipeed-m1s.dts
+@@ -16,6 +16,7 @@ / {
+ 	aliases {
+ 		serial0 = &uart0;
+ 		i2c2 = &i2c2;
++		spi1 = &spi1;
+ 	};
+ 
+ 	chosen {
+@@ -76,6 +77,22 @@ i2c2_pins: i2c2-pins {
+ 		input-enable;
+ 		input-schmitt-enable;
+ 	};
++
++	spi1_pins: spi1-pins {
++		pins = "GPIO29", "GPIO31";	/* MOSI, SCLK */
++		function = "spi1";
++		bias-disable;
++		input-enable;
++	};
++
++	/* Reads as ones if nothing is connected */
++	spi1_miso_pin: spi1-miso-pin {
++		pins = "GPIO30";
++		function = "spi1";
++		bias-pull-up;
++		input-enable;
++		input-schmitt-enable;
++	};
+ };
+ 
+ &i2c_clk {
+@@ -90,6 +107,25 @@ &i2c2 {
+ 	status = "okay";
+ };
+ 
++/* On four free pins of the header, with the chip select on IO28 */
++&spi1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&spi1_pins>, <&spi1_miso_pin>;
++	cs-gpios = <&pinctrl 28 GPIO_ACTIVE_LOW>;
++	status = "okay";
++
++	/*
++	 * For programs that use /dev/spidev1.0. Linux wants the real device
++	 * here, and has no entry for "any". This one is a chip that the spidev
++	 * driver accepts.
++	 */
++	spidev@0 {
++		compatible = "rohm,dh2228fv";
++		reg = <0>;
++		spi-max-frequency = <20000000>;
++	};
++};
++
+ &seceng {
+ 	status = "okay";
+ };

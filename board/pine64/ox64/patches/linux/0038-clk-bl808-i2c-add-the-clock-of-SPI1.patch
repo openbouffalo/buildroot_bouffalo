@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 19:34:42 +0100
+Subject: [PATCH] clk: bl808-i2c: add the clock of SPI1
+
+Its bits are in the same registers as those of I2C2. Take it from the
+crystal as well, which allows SPI clocks of up to 20 MHz.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ drivers/clk/Kconfig         |  8 ++--
+ drivers/clk/clk-bl808-i2c.c | 82 +++++++++++++++++++++++--------------
+ 2 files changed, 55 insertions(+), 35 deletions(-)
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index a6ad323..844b28f 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -164,12 +164,12 @@ config COMMON_CLK_SI570
+ 	  clock generators.
+ 
+ config COMMON_CLK_BL808_I2C
+-	tristate "Clock driver for the Bouffalo Lab BL808 I2C controllers"
++	tristate "Clock driver for the Bouffalo Lab BL808 I2C and SPI controllers"
+ 	depends on SOC_BOUFFALOLAB || COMPILE_TEST
+-	default I2C_BL808 if SOC_BOUFFALOLAB
++	default I2C_BL808 || SPI_BL808 if SOC_BOUFFALOLAB
+ 	help
+-	  This driver supports the clocks of the two I2C controllers in the
+-	  MM domain of the Bouffalo Lab BL808 SoC, I2C2 and I2C3.
++	  This driver supports the clocks of the I2C and SPI controllers in
++	  the MM domain of the Bouffalo Lab BL808 SoC: I2C2, I2C3 and SPI1.
+ 
+ config COMMON_CLK_BM1880
+ 	bool "Clock driver for Bitmain BM1880 SoC"
+diff --git a/drivers/clk/clk-bl808-i2c.c b/drivers/clk/clk-bl808-i2c.c
+index 09d170f..0222ff4 100644
+--- a/drivers/clk/clk-bl808-i2c.c
++++ b/drivers/clk/clk-bl808-i2c.c
+@@ -1,14 +1,19 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Bouffalo Lab BL808 clock driver for the I2C controllers of the MM domain
++ * Bouffalo Lab BL808 clock driver for the I2C and SPI controllers of the MM
++ * domain, which have their bits in the same registers
+  *
+  *   xtal 40 MHz -\
+  *                 mux -+-> /1..256 -> gate -> I2C2
+  *   bus clock ---/     \-> /1..256 -> gate -> I2C3
+  *
+- * The rate of the bus clock depends on what the boot firmware has set up. The
+- * driver therefore always selects the crystal, which is fast enough for I2C,
+- * and leaves the dividers at 1.
++ *   xtal 40 MHz -\
++ *                 mux ---> /1..256 -> gate -> SPI1
++ *   PLL 160 MHz -/
++ *
++ * The rates of the bus clock and the PLL depend on what the boot firmware has
++ * set up. The driver therefore always selects the crystal, and leaves the
++ * dividers at 1. This is fast enough for I2C, and allows 20 MHz for SPI.
+  */
+ 
+ #include <linux/bits.h>
+@@ -21,13 +26,25 @@
+ 
+ /* MM_GLB mm_clk_ctrl_cpu (0x30007000) */
+ #define I2C_CLK_SEL_XTAL	BIT(6)
++#define SPI_CLK_SEL_XTAL	BIT(7)
+ 
+-/* MM_GLB mm_clk_ctrl_peri (0x30007010) and mm_clk_ctrl_peri3 (0x30007018) */
+-#define I2C_CLK_DIV_MASK	GENMASK(7, 0)
+-#define I2C_CLK_DIV_EN		BIT(8)
+-#define I2C_CLK_EN_BIT		9
++#define BL808_REG_COUNT		2
++#define BL808_CLK_COUNT		3
+ 
+-#define BL808_I2C_CLK_COUNT	2
++struct bl808_i2c_clk_desc {
++	const char *name;
++	u32 div_mask;
++	u32 div_en;	/* 0 if the gate does this */
++	u8 reg;
++	u8 gate_bit;
++};
++
++/* MM_GLB mm_clk_ctrl_peri (0x30007010) and mm_clk_ctrl_peri3 (0x30007018) */
++static const struct bl808_i2c_clk_desc bl808_i2c_clks[BL808_CLK_COUNT] = {
++	{ "mm_i2c2", GENMASK(7, 0), BIT(8), 0, 9 },
++	{ "mm_i2c3", GENMASK(7, 0), BIT(8), 1, 9 },
++	{ "mm_spi1", GENMASK(31, 24), 0, 0, 23 },
++};
+ 
+ struct bl808_i2c_clk {
+ 	spinlock_t lock;	/* serialises register updates */
+@@ -36,56 +53,59 @@ struct bl808_i2c_clk {
+ 
+ static int bl808_i2c_clk_probe(struct platform_device *pdev)
+ {
+-	static const char * const names[BL808_I2C_CLK_COUNT] = {
+-		"mm_i2c2", "mm_i2c3",
+-	};
+ 	static const struct clk_parent_data parent = { .index = 0 };
+-	void __iomem *sel_reg, *regs[BL808_I2C_CLK_COUNT];
++	void __iomem *sel_reg, *regs[BL808_REG_COUNT];
+ 	struct device *dev = &pdev->dev;
+ 	struct bl808_i2c_clk *priv;
+ 	unsigned int i;
+ 	u32 val;
+ 
+-	priv = devm_kzalloc(dev, struct_size(priv, data.hws,
+-					     BL808_I2C_CLK_COUNT), GFP_KERNEL);
++	priv = devm_kzalloc(dev, struct_size(priv, data.hws, BL808_CLK_COUNT),
++			    GFP_KERNEL);
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&priv->lock);
+-	priv->data.num = BL808_I2C_CLK_COUNT;
++	priv->data.num = BL808_CLK_COUNT;
+ 
+ 	sel_reg = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(sel_reg))
+ 		return PTR_ERR(sel_reg);
+ 
+-	/* The source and dividers may only be changed while the clocks are off */
+-	for (i = 0; i < BL808_I2C_CLK_COUNT; i++) {
++	for (i = 0; i < BL808_REG_COUNT; i++) {
+ 		regs[i] = devm_platform_ioremap_resource(pdev, i + 1);
+ 		if (IS_ERR(regs[i]))
+ 			return PTR_ERR(regs[i]);
++	}
++
++	/* The source and dividers may only be changed while the clocks are off */
++	for (i = 0; i < BL808_CLK_COUNT; i++) {
++		const struct bl808_i2c_clk_desc *desc = &bl808_i2c_clks[i];
+ 
+-		val = readl(regs[i]);
+-		val &= ~BIT(I2C_CLK_EN_BIT);
+-		writel(val, regs[i]);
++		val = readl(regs[desc->reg]);
++		val &= ~BIT(desc->gate_bit);
++		writel(val, regs[desc->reg]);
+ 
+-		val &= ~I2C_CLK_DIV_MASK;
+-		val |= I2C_CLK_DIV_EN;
+-		writel(val, regs[i]);
++		val &= ~desc->div_mask;
++		val |= desc->div_en;
++		writel(val, regs[desc->reg]);
+ 	}
+ 
+-	writel(readl(sel_reg) | I2C_CLK_SEL_XTAL, sel_reg);
++	writel(readl(sel_reg) | I2C_CLK_SEL_XTAL | SPI_CLK_SEL_XTAL, sel_reg);
+ 
+-	for (i = 0; i < BL808_I2C_CLK_COUNT; i++) {
++	for (i = 0; i < BL808_CLK_COUNT; i++) {
++		const struct bl808_i2c_clk_desc *desc = &bl808_i2c_clks[i];
+ 		struct clk_hw *hw;
+ 
+-		hw = devm_clk_hw_register_gate_parent_data(dev, names[i],
+-							   &parent, 0, regs[i],
+-							   I2C_CLK_EN_BIT, 0,
++		hw = devm_clk_hw_register_gate_parent_data(dev, desc->name,
++							   &parent, 0,
++							   regs[desc->reg],
++							   desc->gate_bit, 0,
+ 							   &priv->lock);
+ 		if (IS_ERR(hw))
+ 			return dev_err_probe(dev, PTR_ERR(hw),
+ 					     "failed to register %s\n",
+-					     names[i]);
++					     desc->name);
+ 		priv->data.hws[i] = hw;
+ 	}
+ 
+@@ -108,5 +128,5 @@ static struct platform_driver bl808_i2c_clk_driver = {
+ };
+ module_platform_driver(bl808_i2c_clk_driver);
+ 
+-MODULE_DESCRIPTION("Bouffalo Lab BL808 I2C clock driver");
++MODULE_DESCRIPTION("Bouffalo Lab BL808 I2C and SPI clock driver");
+ MODULE_LICENSE("GPL");

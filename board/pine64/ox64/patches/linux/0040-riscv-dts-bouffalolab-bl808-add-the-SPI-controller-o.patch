@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Illya Antonyuk <illantalex84@gmail.com>
+Date: Sat, 19 Dec 2026 19:34:43 +0100
+Subject: [PATCH] riscv: dts: bouffalolab: bl808: add the SPI controller of the
+ MM domain
+
+Its role is selected in a register of the GLB block, which holds bits of
+other units too. Describe that one as a syscon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Illya Antonyuk <illantalex84@gmail.com>
+---
+ arch/riscv/boot/dts/bouffalolab/bl808.dtsi | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+index d1de670..15a618c 100644
+--- a/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
++++ b/arch/riscv/boot/dts/bouffalolab/bl808.dtsi
+@@ -118,6 +118,23 @@ i2c3: i2c@30004000 {
+ 			status = "disabled";
+ 		};
+ 
++		/* Bits 27 and 28 are the role and the MOSI/MISO swap of SPI1 */
++		glb_parm: syscon@20000510 {
++			compatible = "bflb,bl808-glb-parm", "syscon";
++			reg = <0x20000510 0x4>;
++		};
++
++		spi1: spi@30008000 {
++			compatible = "bflb,bl808-spi";
++			reg = <0x30008000 0x1000>;
++			interrupts = <23 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&i2c_clk 2>;
++			bflb,host-mode = <&glb_parm 27>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
+ 		uart0: serial@30002000 {
+ 			compatible = "bflb,bl808-uart";
+ 			reg = <0x30002000 0x1000>;
